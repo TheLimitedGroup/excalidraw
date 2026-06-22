@@ -261,6 +261,9 @@ import {
   getActiveTextElement,
   isEligibleFrameChildType,
   getBindingStrategyForDraggingBindingElementEndpoints,
+  getMarkdownTaskHit,
+  isMarkdownTextElement,
+  toggleMarkdownTask,
 } from "@excalidraw/element";
 
 import type { GlobalPoint, LocalPoint, Radians } from "@excalidraw/math";
@@ -5968,6 +5971,82 @@ class App extends React.Component<AppProps, AppState> {
     return true;
   };
 
+  private handleMarkdownTaskPointerDown = (
+    hitElement: NonDeletedExcalidrawElement | null,
+    point: Readonly<{ x: number; y: number }>,
+  ) => {
+    if (
+      this.state.viewModeEnabled ||
+      !hitElement ||
+      !isTextElement(hitElement) ||
+      !isMarkdownTextElement(hitElement) ||
+      this.state.editingTextElement?.id === hitElement.id
+    ) {
+      return false;
+    }
+
+    const taskHit = getMarkdownTaskHit(hitElement, point);
+    if (!taskHit) {
+      return false;
+    }
+
+    const nextOriginalText = toggleMarkdownTask(
+      hitElement.originalText,
+      taskHit.sourceLineIndex,
+    );
+
+    if (nextOriginalText === hitElement.originalText) {
+      return false;
+    }
+
+    const elementsMap = this.scene.getElementsMapIncludingDeleted();
+    const nextElements = this.scene
+      .getElementsIncludingDeleted()
+      .map((element) => {
+        if (element.id === hitElement.id && isTextElement(element)) {
+          return newElementWith(element, {
+            originalText: nextOriginalText,
+            ...refreshTextDimensions(
+              element,
+              getContainerElement(element, elementsMap),
+              elementsMap,
+              nextOriginalText,
+            ),
+          });
+        }
+
+        return element;
+      });
+
+    this.updateScene({
+      elements: nextElements,
+      appState: {
+        editingTextElement: null,
+        selectedElementIds: makeNextSelectedElementIds(
+          { [hitElement.id]: true },
+          this.state,
+        ),
+      },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    return true;
+  };
+
+  private isHittingMarkdownTask = (
+    hitElement: ExcalidrawElement | null,
+    point: Readonly<{ x: number; y: number }>,
+  ) => {
+    return (
+      !this.state.viewModeEnabled &&
+      hitElement &&
+      isTextElement(hitElement) &&
+      isMarkdownTextElement(hitElement) &&
+      this.state.editingTextElement?.id !== hitElement.id &&
+      !!getMarkdownTaskHit(hitElement, point)
+    );
+  };
+
   // NOTE: Hot path for hit testing, so avoid unnecessary computations
   private getElementAtPosition(
     x: number,
@@ -7409,6 +7488,8 @@ class App extends React.Component<AppProps, AppState> {
         !this.state.showHyperlinkPopup
       ) {
         this.setState({ showHyperlinkPopup: "info" });
+      } else if (this.isHittingMarkdownTask(hitElement, scenePointer)) {
+        setCursor(this.interactiveCanvas, CURSOR_TYPE.POINTER);
       } else if (this.state.activeTool.type === "text") {
         setCursor(
           this.interactiveCanvas,
@@ -7872,6 +7953,19 @@ class App extends React.Component<AppProps, AppState> {
     // State for the duration of a pointer interaction, which starts with a
     // pointerDown event, ends with a pointerUp event (or another pointerDown)
     const pointerDownState = this.initialPointerDownState(event);
+
+    if (
+      this.handleMarkdownTaskPointerDown(
+        this.getElementAtPosition(
+          pointerDownState.origin.x,
+          pointerDownState.origin.y,
+          { preferSelected: true },
+        ),
+        pointerDownState.origin,
+      )
+    ) {
+      return;
+    }
 
     this.setState({
       selectedElementsAreBeingDragged: false,

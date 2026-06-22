@@ -31,6 +31,7 @@ import {
   resolvablePromise,
   isRunningInIframe,
   isDevEnv,
+  getLineHeight,
 } from "@excalidraw/common";
 import polyfill from "@excalidraw/excalidraw/polyfill";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -47,7 +48,12 @@ import {
   share,
   youtubeIcon,
 } from "@excalidraw/excalidraw/components/icons";
-import { isElementLink } from "@excalidraw/element";
+import {
+  isElementLink,
+  MARKDOWN_TEXT_ELEMENT_CUSTOM_DATA_KEY,
+  newTextElement,
+  syncInvalidIndices,
+} from "@excalidraw/element";
 import {
   bumpElementVersions,
   restoreAppState,
@@ -105,6 +111,11 @@ import {
   ExportToExcalidrawPlus,
   exportToExcalidrawPlus,
 } from "./components/ExportToExcalidrawPlus";
+import {
+  isMarkdownFile,
+  openMarkdownFile,
+  readMarkdownFile,
+} from "./components/MarkdownEditor/file";
 import { TopErrorBoundary } from "./components/TopErrorBoundary";
 
 import {
@@ -148,6 +159,7 @@ import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanne
 import { AppSidebar } from "./components/AppSidebar";
 
 import type { CollabAPI } from "./collab/Collab";
+import type { MarkdownFile } from "./components/MarkdownEditor/file";
 
 polyfill();
 
@@ -418,6 +430,103 @@ const ExcalidrawWrapper = () => {
   });
 
   const [, forceRefresh] = useState(false);
+
+  const loadMarkdownDocument = useCallback(
+    (file: MarkdownFile) => {
+      if (!excalidrawAPI) {
+        return;
+      }
+
+      const appState = excalidrawAPI.getAppState();
+      const fontFamily = appState.currentItemFontFamily;
+      const textElement = newTextElement({
+        x: -appState.scrollX + appState.width / 2,
+        y: -appState.scrollY + appState.height / 2,
+        strokeColor: appState.currentItemStrokeColor,
+        backgroundColor: appState.currentItemBackgroundColor,
+        fillStyle: appState.currentItemFillStyle,
+        strokeWidth: appState.currentItemStrokeWidth,
+        strokeStyle: appState.currentItemStrokeStyle,
+        roughness: appState.currentItemRoughness,
+        opacity: appState.currentItemOpacity,
+        text: file.markdown,
+        fontSize: appState.currentItemFontSize,
+        fontFamily,
+        textAlign: appState.currentItemTextAlign,
+        verticalAlign: "top",
+        lineHeight: getLineHeight(fontFamily),
+        customData: {
+          [MARKDOWN_TEXT_ELEMENT_CUSTOM_DATA_KEY]: true,
+          sourceFileName: file.name,
+        },
+      });
+
+      const nextElements = syncInvalidIndices([
+        ...excalidrawAPI.getSceneElementsIncludingDeleted(),
+        textElement,
+      ]);
+
+      excalidrawAPI.updateScene({
+        elements: nextElements,
+        appState: {
+          selectedElementIds: { [textElement.id]: true },
+          selectedGroupIds: {},
+          editingTextElement: null,
+        },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      excalidrawAPI.scrollToContent(textElement, { animate: true });
+      excalidrawAPI?.setToast({
+        message: `Opened ${file.name} as Markdown text`,
+        duration: 3000,
+      });
+    },
+    [excalidrawAPI],
+  );
+
+  const handleOpenMarkdownFile = useCallback(async () => {
+    try {
+      const file = await openMarkdownFile();
+
+      if (file) {
+        loadMarkdownDocument(file);
+      }
+    } catch (error: any) {
+      if (error?.name !== "AbortError") {
+        setErrorMessage(error.message);
+      }
+    }
+  }, [loadMarkdownDocument]);
+
+  const handleMarkdownDropCapture = useCallback(
+    async (event: React.DragEvent<HTMLDivElement>) => {
+      const file = Array.from(event.dataTransfer.files).find(isMarkdownFile);
+
+      if (!file) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      try {
+        loadMarkdownDocument(await readMarkdownFile(file));
+      } catch (error: any) {
+        setErrorMessage(error.message);
+      }
+    },
+    [loadMarkdownDocument],
+  );
+
+  const handleMarkdownDragOverCapture = (
+    event: React.DragEvent<HTMLDivElement>,
+  ) => {
+    if (
+      Array.from(event.dataTransfer.items).some((item) => item.kind === "file")
+    ) {
+      event.preventDefault();
+    }
+  };
 
   useEffect(() => {
     if (isDevEnv()) {
@@ -906,6 +1015,8 @@ const ExcalidrawWrapper = () => {
       className={clsx("excalidraw-app", {
         "is-collaborating": isCollaborating,
       })}
+      onDropCapture={handleMarkdownDropCapture}
+      onDragOverCapture={handleMarkdownDragOverCapture}
     >
       <Excalidraw
         onChange={onChange}
@@ -985,6 +1096,7 @@ const ExcalidrawWrapper = () => {
       >
         <AppMainMenu
           onCollabDialogOpen={onCollabDialogOpen}
+          onMarkdownFileOpen={handleOpenMarkdownFile}
           isCollaborating={isCollaborating}
           isCollabEnabled={!isCollabDisabled}
           theme={appTheme}
@@ -992,6 +1104,7 @@ const ExcalidrawWrapper = () => {
         />
         <AppWelcomeScreen
           onCollabDialogOpen={onCollabDialogOpen}
+          onMarkdownFileOpen={handleOpenMarkdownFile}
           isCollabEnabled={!isCollabDisabled}
         />
         <OverwriteConfirmDialog>

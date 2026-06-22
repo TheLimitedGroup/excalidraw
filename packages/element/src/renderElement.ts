@@ -46,6 +46,10 @@ import { getElementAbsoluteCoords, getElementBounds } from "./bounds";
 import { getUncroppedImageElement } from "./cropElement";
 import { LinearElementEditor } from "./linearElementEditor";
 import {
+  isMarkdownTextElement,
+  renderMarkdownTextElement,
+} from "./markdownText";
+import {
   getBoundTextElement,
   getContainerCoords,
   getContainerElement,
@@ -141,6 +145,7 @@ export interface ExcalidrawElementWithCanvas {
   canvasOffsetX: number;
   canvasOffsetY: number;
   boundTextElementVersion: number | null;
+  markdownEditingElementId: string | null;
   imageCrop: ExcalidrawImageElement["crop"] | null;
   containingFrameOpacity: number;
   boundTextCanvas: HTMLCanvasElement;
@@ -253,7 +258,7 @@ const generateElementCanvas = (
 
   const rc = rough.canvas(canvas);
 
-  drawElementOnCanvas(element, rc, context, renderConfig);
+  drawElementOnCanvas(element, rc, context, renderConfig, appState);
 
   context.restore();
 
@@ -330,6 +335,13 @@ const generateElementCanvas = (
     canvasOffsetY,
     boundTextElementVersion:
       getBoundTextElement(element, elementsMap)?.version || null,
+    markdownEditingElementId:
+      "editingTextElement" in appState &&
+      appState.editingTextElement &&
+      isTextElement(element) &&
+      isMarkdownTextElement(element)
+        ? appState.editingTextElement.id
+        : null,
     containingFrameOpacity:
       getContainingFrame(element, elementsMap)?.opacity || 100,
     boundTextCanvas,
@@ -389,6 +401,7 @@ const drawElementOnCanvas = (
   rc: RoughCanvas,
   context: CanvasRenderingContext2D,
   renderConfig: StaticCanvasRenderConfig,
+  appState: StaticCanvasAppState | InteractiveCanvasAppState,
 ) => {
   switch (element.type) {
     case "rectangle":
@@ -561,6 +574,19 @@ const drawElementOnCanvas = (
         );
         context.textAlign = element.textAlign as CanvasTextAlign;
 
+        if (
+          isMarkdownTextElement(element) &&
+          (!("editingTextElement" in appState) ||
+            appState.editingTextElement?.id !== element.id)
+        ) {
+          renderMarkdownTextElement(element, context, renderConfig);
+          context.restore();
+          if (shouldTemporarilyAttach) {
+            context.canvas.remove();
+          }
+          break;
+        }
+
         // Canvas does not support multiline text by default
         const lines = element.text.replace(/\r\n?/g, "\n").split("\n");
 
@@ -624,6 +650,13 @@ const generateElementWithCanvas = (
   const boundTextElement = getBoundTextElement(element, elementsMap);
   const boundTextElementVersion = boundTextElement?.version || null;
   const imageCrop = isImageElement(element) ? element.crop : null;
+  const markdownEditingElementId =
+    "editingTextElement" in appState &&
+    appState.editingTextElement &&
+    isTextElement(element) &&
+    isMarkdownTextElement(element)
+      ? appState.editingTextElement.id
+      : null;
 
   const containingFrameOpacity =
     getContainingFrame(element, elementsMap)?.opacity || 100;
@@ -633,6 +666,8 @@ const generateElementWithCanvas = (
     shouldRegenerateBecauseZoom ||
     prevElementWithCanvas.theme !== appState.theme ||
     prevElementWithCanvas.boundTextElementVersion !== boundTextElementVersion ||
+    prevElementWithCanvas.markdownEditingElementId !==
+      markdownEditingElementId ||
     prevElementWithCanvas.imageCrop !== imageCrop ||
     prevElementWithCanvas.containingFrameOpacity !== containingFrameOpacity ||
     // since we rotate the canvas when copying from cached canvas, we don't
@@ -753,6 +788,47 @@ const drawElementFromCanvas = (
   // Clear the nested element we appended to the DOM
 };
 
+const drawElementDirectly = (
+  element: NonDeletedExcalidrawElement,
+  elementsMap: RenderableElementsMap,
+  rc: RoughCanvas,
+  context: CanvasRenderingContext2D,
+  renderConfig: StaticCanvasRenderConfig,
+  appState: StaticCanvasAppState | InteractiveCanvasAppState,
+) => {
+  const [x1, y1, x2, y2] = getElementAbsoluteCoords(element, elementsMap);
+  const cx = (x1 + x2) / 2 + appState.scrollX;
+  const cy = (y1 + y2) / 2 + appState.scrollY;
+  let shiftX = (x2 - x1) / 2 - (element.x - x1);
+  let shiftY = (y2 - y1) / 2 - (element.y - y1);
+
+  if (isTextElement(element)) {
+    const container = getContainerElement(element, elementsMap);
+    if (isArrowElement(container)) {
+      const boundTextCoords = LinearElementEditor.getBoundTextElementPosition(
+        container,
+        element as ExcalidrawTextElementWithContainer,
+        elementsMap,
+      );
+      shiftX = (x2 - x1) / 2 - (boundTextCoords.x - x1);
+      shiftY = (y2 - y1) / 2 - (boundTextCoords.y - y1);
+    }
+  }
+
+  context.save();
+  context.translate(cx, cy);
+  context.rotate(element.angle);
+
+  if (element.type === "image") {
+    // note: scale must be applied *after* rotating
+    context.scale(element.scale[0], element.scale[1]);
+  }
+
+  context.translate(-shiftX, -shiftY);
+  drawElementOnCanvas(element, rc, context, renderConfig, appState);
+  context.restore();
+};
+
 export const renderSelectionElement = (
   element: NonDeletedExcalidrawElement,
   context: CanvasRenderingContext2D,
@@ -854,7 +930,7 @@ export const renderElement = (
         context.translate(cx, cy);
         context.rotate(element.angle);
         context.translate(-shiftX, -shiftY);
-        drawElementOnCanvas(element, rc, context, renderConfig);
+        drawElementOnCanvas(element, rc, context, renderConfig, appState);
         context.restore();
       } else {
         const elementWithCanvas = generateElementWithCanvas(
@@ -940,7 +1016,13 @@ export const renderElement = (
 
           tempCanvasContext.translate(-shiftX, -shiftY);
 
-          drawElementOnCanvas(element, tempRc, tempCanvasContext, renderConfig);
+          drawElementOnCanvas(
+            element,
+            tempRc,
+            tempCanvasContext,
+            renderConfig,
+            appState,
+          );
 
           tempCanvasContext.translate(shiftX, shiftY);
 
@@ -979,13 +1061,30 @@ export const renderElement = (
           }
 
           context.translate(-shiftX, -shiftY);
-          drawElementOnCanvas(element, rc, context, renderConfig);
+          drawElementOnCanvas(element, rc, context, renderConfig, appState);
         }
 
         context.restore();
         // not exporting → optimized rendering (cache & render from element
         // canvases)
       } else {
+        if (
+          isTextElement(element) &&
+          isMarkdownTextElement(element) &&
+          (!("editingTextElement" in appState) ||
+            appState.editingTextElement?.id !== element.id)
+        ) {
+          drawElementDirectly(
+            element,
+            elementsMap,
+            rc,
+            context,
+            renderConfig,
+            appState,
+          );
+          break;
+        }
+
         const elementWithCanvas = generateElementWithCanvas(
           element,
           allElementsMap,
